@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     io::{Cursor, Write},
     path::{MAIN_SEPARATOR, Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 use flate2::read::GzDecoder;
@@ -14,6 +14,26 @@ use walkdir::WalkDir;
 use zip::{ZipArchive, ZipWriter, write::FileOptions};
 
 use crate::{IntoIoError, JsonDownloadError, download, error::IoError};
+
+#[cfg(target_os = "android")]
+static ANDROID_LAUNCHER_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_android_launcher_dir<P: AsRef<Path>>(path: P) {
+    let _ = ANDROID_LAUNCHER_DIR.set(path.as_ref().to_path_buf());
+}
+
+#[cfg(target_os = "android")]
+fn get_android_launcher_dir_raw() -> Option<PathBuf> {
+    if let Some(dir) = ANDROID_LAUNCHER_DIR.get() {
+        return Some(dir.clone());
+    }
+    std::env::var("QL_DIR")
+        .or_else(|_| std::env::var("QLDIR"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+}
 
 /// The path to the QuantumLauncher root folder.
 ///
@@ -51,20 +71,31 @@ pub static LAUNCHER_CACHE_DIR: LazyLock<PathBuf> =
 /// - if the launcher directory could not be created (permissions issue)
 #[allow(clippy::doc_markdown)]
 pub fn get_launcher_dir() -> Result<PathBuf, IoError> {
-    let launcher_directory = if let Ok(n) = std::env::var("QL_DIR").or(std::env::var("QLDIR")) {
-        let path = PathBuf::from(n);
-        std::fs::create_dir_all(&path).path(&path)?;
-        canonicalize_s(&path)
-    } else if let Some(n) = check_qlportable_file() {
-        canonicalize_s(&n.path)
-    } else {
-        dirs::data_dir()
-            .ok_or(IoError::LauncherDirNotFound)?
-            .join("QuantumLauncher")
-    };
+    #[cfg(target_os = "android")]
+    {
+        let launcher_directory =
+            get_android_launcher_dir_raw().ok_or(IoError::LauncherDirNotFound)?;
+        std::fs::create_dir_all(&launcher_directory).path(&launcher_directory)?;
+        return Ok(canonicalize_s(&launcher_directory));
+    }
 
-    std::fs::create_dir_all(&launcher_directory).path(&launcher_directory)?;
-    Ok(launcher_directory)
+    #[cfg(not(target_os = "android"))]
+    {
+        let launcher_directory = if let Ok(n) = std::env::var("QL_DIR").or(std::env::var("QLDIR")) {
+            let path = PathBuf::from(n);
+            std::fs::create_dir_all(&path).path(&path)?;
+            canonicalize_s(&path)
+        } else if let Some(n) = check_qlportable_file() {
+            canonicalize_s(&n.path)
+        } else {
+            dirs::data_dir()
+                .ok_or(IoError::LauncherDirNotFound)?
+                .join("QuantumLauncher")
+        };
+
+        std::fs::create_dir_all(&launcher_directory).path(&launcher_directory)?;
+        Ok(launcher_directory)
+    }
 }
 
 /// Returns the path to the cache directory for downloadables for QuantumLauncher.
@@ -82,13 +113,23 @@ pub fn get_launcher_dir() -> Result<PathBuf, IoError> {
 /// - if you're on an unsupported platform (other than Windows, Linux, macOS, Redox, any linux-like unix)
 /// - if the cache directory could not be created (permissions issue)
 pub fn get_launcher_cache_dir() -> Result<PathBuf, IoError> {
-    let cache_dir = dirs::cache_dir()
-        .map(|n| n.join("QuantumLauncher"))
-        .filter(|n| *n != *LAUNCHER_DIR) // Don't want to accidentally put cache in our root dir
-        .unwrap_or_else(|| LAUNCHER_DIR.join("downloads/cache"));
+    #[cfg(target_os = "android")]
+    {
+        let cache_dir = LAUNCHER_DIR.join("downloads/cache");
+        std::fs::create_dir_all(&cache_dir).path(&cache_dir)?;
+        return Ok(cache_dir);
+    }
 
-    std::fs::create_dir_all(&cache_dir).path(&cache_dir)?;
-    Ok(cache_dir)
+    #[cfg(not(target_os = "android"))]
+    {
+        let cache_dir = dirs::cache_dir()
+            .map(|n| n.join("QuantumLauncher"))
+            .filter(|n| *n != *LAUNCHER_DIR) // Don't want to accidentally put cache in our root dir
+            .unwrap_or_else(|| LAUNCHER_DIR.join("downloads/cache"));
+
+        std::fs::create_dir_all(&cache_dir).path(&cache_dir)?;
+        Ok(cache_dir)
+    }
 }
 
 struct QlDirInfo {
@@ -184,11 +225,19 @@ fn check_qlportable_file() -> Option<QlDirInfo> {
 #[must_use]
 #[allow(clippy::doc_markdown)]
 pub fn is_new_user() -> bool {
-    let Some(data_directory) = dirs::data_dir() else {
-        return false;
-    };
-    let launcher_directory = data_directory.join("QuantumLauncher");
-    !launcher_directory.exists()
+    #[cfg(target_os = "android")]
+    {
+        return !LAUNCHER_DIR.exists();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(data_directory) = dirs::data_dir() else {
+            return false;
+        };
+        let launcher_directory = data_directory.join("QuantumLauncher");
+        !launcher_directory.exists()
+    }
 }
 
 /// Downloads a file from the given URL into a `String`.
